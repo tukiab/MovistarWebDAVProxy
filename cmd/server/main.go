@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -263,6 +264,24 @@ func main() {
 	panelURL := config.BuildServiceURL("WEBUI_URL", webPort, true) // se busca GetLocalIP cuando no definido
 	webdavURL := config.BuildServiceURL("WEBDAV_URL", webdavHostPort, false)
 
+	// 1. Reservamos el puerto, comprueba que no esté en uso
+	davLn, err := net.Listen("tcp", ":"+webdavPort)
+	if err != nil {
+		logger.Log("[FATAL] Error en servidor WebDAV: %v", err)
+		//_ = notifier.Alert("", "🛑", "Error al iniciar servidor WebDAV", "No se pudo abrir el puerto WebDAV. Se detiene...", err.Error())
+
+		_ = notifier.Alert(
+			"",
+			"🛑",
+			"Error al iniciar servidor WebDAV",
+			fmt.Sprintf("No se pudo abrir el puerto :%s (puede estar en uso o sin permisos). Revisa los procesos activos o cambia el puerto en la configuración para que el servicio pueda arrancar. El proxy se detendrá.", webdavPort),
+			err.Error(),
+		)
+		// en uso [FATAL] Error en servidor WebDAV: listen tcp :8080: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.
+		// Paramos, evitando dejar el contenedor muerto...
+		os.Exit(1)
+	}
+
 	davHTTP := &http.Server{
 		Addr:              ":" + webdavPort,
 		Handler:           webdavServer,
@@ -272,20 +291,49 @@ func main() {
 		ConnState:         webdavServer.ConnState,
 	}
 
+	logger.Log("[WebDAV] ✔ Servidor WebDAV escuchando en :%s (público) | :%s (interno)", webdavHostPort, webdavPort)
+
 	go func() {
-		logger.Log("[WebDAV] ✔ Servidor WebDAV escuchando en :%s (público) | :%s (interno)", webdavHostPort, webdavPort)
-		if err := davHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := davHTTP.Serve(davLn); err != nil && err != http.ErrServerClosed {
 			logger.Log("[FATAL] Error en servidor WebDAV: %v", err)
-			_ = notifier.Alert("", "🛑", "Servidor WebDAV detenido", "El servidor WebDAV se detuvo inesperadamente.", err.Error())
+			_ = notifier.Alert("", "🛑", "Servidor WebDAV detenido", "El servidor WebDAV se detuvo inesperadamente. Comenzando apagado...", err.Error())
+			os.Exit(1)
 		}
 	}()
 
 	// 4. Servidor Web UI
+
+	// Comprobamos primero que el puerto esté libre antes de arrancar tareas en segundo plano
+	uiLn, err := net.Listen("tcp", ":"+webPort)
+	if err != nil {
+		logger.Log("[FATAL] Error en servidor Web UI: %v", err)
+		_ = notifier.Alert(
+			"",
+			"🛑",
+			"Error al iniciar Panel Web (WebUI)",
+			fmt.Sprintf("No se pudo abrir el puerto :%s (puede estar en uso o sin permisos). Revisa los procesos activos o cambia el puerto en la configuración para que el servicio pueda arrancar. El proxy se detendrá.", webPort),
+			err.Error(),
+		)
+		// fmt.Sprintf("No se pudo abrir el puerto :%s. Comprueba que esté libre o configura otro puerto para que el proxy funcione. El proceso se detiene.", webPort),
+		_ = davHTTP.Close()
+		os.Exit(1)
+	}
+
 	// avisará por telegram si OnSessionExpired, al cargas notificaciones
+	// Conexión entre el Panel Web y el servidor WebDAV
 	uiServer := webui.NewServerWithAuth(client, webdavServer, uiAuth)
+
+	// Hace el puente inverso: conecta el sistema de inicio de sesión del Panel Web (:5000) con el Explorador Web para compartir sesión
 	webdavServer.SetBrowserAuth(uiServer.BrowserAuth())
+
+	// Tareas automáticas en segundo plano
+
+	// Vigila continuamente la salud de la sesión y envía las alertas de Telegram si la cuenta caduca o pierde conexión.
 	go watchHealth(ctx, webSess)
+
+	// Registra el límite de tamaño de subida (4 GB) para avisar si un archivo lo supera.
 	watchUploadSizeLimit()
+
 	// Contenido de los archivos diminutos (fichas del chunker...), una vez y en segundo
 	// plano cuando la base local esté sincronizada.
 	go func() {
@@ -303,7 +351,11 @@ func main() {
 			}
 		}
 	}()
+
+	// Comprueba cada hora en GitHub si hay una versión nueva del proxy disponible para mostrar el aviso en el panel web
 	go uiServer.UpdateChecker().Start(ctx, time.Hour)
+
+	// Configuración exclusiva del Modo Web
 	if webSess != nil {
 		view := webSess.LoginView()
 		uiServer.SetWebLogin(view.Handler("/web-login/"))
@@ -313,6 +365,7 @@ func main() {
 		uiServer.SetWebSessionStatus(func() map[string]interface{} { return acct.status(webSess.Status()) })
 	}
 
+	// Arranque del servidor HTTP
 	uiHTTP := &http.Server{
 		Addr:              ":" + webPort,
 		Handler:           uiServer.Routes(),
@@ -322,6 +375,7 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	// Pone el panel web a escuchar peticiones en segundo plano sobre el puerto uiLn que ya abrimos y verificamos.
 	go func() {
 		// por privacidad, sólo se añade la url en logs con modo debug
 		if logger.IsDebugEnabled() {
@@ -329,10 +383,13 @@ func main() {
 		} else {
 			logger.Log("[WebUI] ✔ Panel de Control escuchando en :%s", webPort)
 		}
-		if err := uiHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
+		if err := uiHTTP.Serve(uiLn); err != nil && err != http.ErrServerClosed {
 			logger.Log("[FATAL] Error en servidor Web UI: %v", err)
-			_ = notifier.Alert("", "🛑", "Servidor WebUI detenido", "El panel de control WebUI se detuvo inesperadamente.", err.Error())
+			_ = notifier.Alert("", "🛑", "Servidor WebUI detenido", "El panel de control WebUI se detuvo inesperadamente. Apagando...", err.Error())
+			os.Exit(1)
 		}
+
 	}()
 
 	// Aviso inicial, revisamos si hay avisos.	PDTE completar con getLocalIP() aunque debería tener variable config mejor WEBUI_URL
